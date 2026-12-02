@@ -36,6 +36,35 @@ let reconnectTimer = null;
 
 // Procurement 22-Step Workflow State
 const pendingProcurementPromptByPhone = new Map();
+const recentIncomingLogs = [];
+function logIncomingEvent(entry) {
+  recentIncomingLogs.unshift({ time: new Date().toISOString(), ...entry });
+  if (recentIncomingLogs.length > 25) recentIncomingLogs.pop();
+}
+
+function extractMessageText(message) {
+  if (!message) return '';
+  let m = message;
+  // Unwrap WhatsApp message wrappers (disappearing/ephemeral, viewOnce, edited, etc.)
+  for (let i = 0; i < 4; i++) {
+    if (m.ephemeralMessage?.message) { m = m.ephemeralMessage.message; continue; }
+    if (m.viewOnceMessage?.message) { m = m.viewOnceMessage.message; continue; }
+    if (m.viewOnceMessageV2?.message) { m = m.viewOnceMessageV2.message; continue; }
+    if (m.viewOnceMessageV2Extension?.message) { m = m.viewOnceMessageV2Extension.message; continue; }
+    if (m.documentWithCaptionMessage?.message) { m = m.documentWithCaptionMessage.message; continue; }
+    if (m.editedMessage?.message?.protocolMessage?.editedMessage) { m = m.editedMessage.message.protocolMessage.editedMessage; continue; }
+    break;
+  }
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.buttonsResponseMessage?.selectedDisplayText ||
+    m.listResponseMessage?.title ||
+    ''
+  ).trim();
+}
 const WORKFLOW_STEPS = [
   { step: 1, text: "Suppliers ලාට Quotations යැව්වාද?", title: "Send Quotations to Suppliers", category: "Tendering" },
   { step: 2, text: "Quotations Open කළාද?", title: "Open Quotations", category: "Tendering" },
@@ -446,27 +475,48 @@ async function connectToWhatsApp(force = false) {
       }
     });
 
-    // Listen for incoming messages (Two-Way YES / NO reply handling)
+    // Listen for incoming messages (Two-Way YES / NO / CANCEL reply handling)
     mySock.ev.on('messages.upsert', async (m) => {
       if (mySocketId !== currentSocketId) return;
-      if (m.type !== 'notify') return;
+      if (m.type !== 'notify' && m.type !== 'append') return;
 
       for (const msg of m.messages) {
-        if (!msg.message || msg.key.fromMe) continue;
+        const remoteJid = msg.key?.remoteJid || '';
+        const altJid = msg.key?.remoteJidAlt || msg.key?.senderPn || '';
+        if (!remoteJid || remoteJid.includes('@g.us') || remoteJid === 'status@broadcast') continue;
 
-        const remoteJid = msg.key.remoteJid || '';
-        if (remoteJid.includes('@g.us')) continue; // Ignore groups
+        if (!msg.message || msg.key.fromMe) {
+          if (m.type === 'notify') {
+            logIncomingEvent({
+              event: 'skipped',
+              reason: !msg.message ? 'no_message_body' : 'fromMe',
+              remoteJid,
+              altJid
+            });
+          }
+          continue;
+        }
 
-        const text = (
-          msg.message.conversation ||
-          msg.message.extendedTextMessage?.text ||
-          msg.message.imageMessage?.caption ||
-          ''
-        ).trim();
+        // Ignore old history sync appends (only process append if message is very recent: within 2 minutes)
+        if (m.type === 'append') {
+          const tsSec = Number(msg.messageTimestamp || 0);
+          const ageSec = Math.floor(Date.now() / 1000) - tsSec;
+          if (!tsSec || ageSec > 120) continue;
+        }
 
-        if (!text) continue;
+        const text = extractMessageText(msg.message);
 
-        await handleIncomingReply(text, remoteJid);
+        if (!text) {
+          logIncomingEvent({
+            event: 'empty_text',
+            remoteJid,
+            altJid,
+            msgKeys: Object.keys(msg.message || {})
+          });
+          continue;
+        }
+
+        await handleIncomingReply(text, remoteJid, altJid);
       }
     });
 
@@ -765,13 +815,33 @@ function getMilestoneDescription(milestone, days) {
 }
 
 /**
- * Resolve phone number from JID (handles normal phone JIDs and WhatsApp privacy @lid)
+ * Resolve phone number from JID (handles normal phone JIDs, Baileys v7 remoteJidAlt, and WhatsApp privacy @lid)
  */
-function resolvePhoneFromJid(jid) {
+async function resolvePhoneFromJid(jid, altJid = '') {
+  // 1. Prefer Baileys v7 remoteJidAlt / senderPn when it carries the real phone number
+  if (altJid && !altJid.includes('@lid')) {
+    const altRaw = altJid.split('@')[0].split(':')[0];
+    const altCleaned = cleanPhoneNumber(altRaw);
+    if (altCleaned) return altCleaned;
+  }
+
   if (!jid) return '';
   const rawId = jid.split('@')[0].split(':')[0];
 
   if (jid.includes('@lid')) {
+    // 2. Try Baileys v7 built-in signalRepository lidMapping lookup
+    try {
+      const pnJid = await sock?.signalRepository?.lidMapping?.getPNForLID?.(jid);
+      if (pnJid) {
+        const pnRaw = String(pnJid).split('@')[0].split(':')[0];
+        const pnCleaned = cleanPhoneNumber(pnRaw);
+        if (pnCleaned) return pnCleaned;
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    // 3. Fallback to auth directory lid-mapping reverse file
     try {
       const reverseMapPath = path.join(AUTH_DIR, `lid-mapping-${rawId}_reverse.json`);
       if (fs.existsSync(reverseMapPath)) {
@@ -812,9 +882,9 @@ function isPhoneInTargetList(phone, rawId, targetList) {
 }
 
 /**
- * Handle Two-Way Replies ("YES" or "NO") with One-by-One Waiting Queue
+ * Handle Two-Way Replies ("YES", "NO", or "CANCEL") with One-by-One Waiting Queue
  */
-async function handleIncomingReply(text, remoteJid) {
+async function handleIncomingReply(text, remoteJid, altJid = '') {
   const db = getDb();
   if (!db) {
     console.error('❌ Firestore not initialized.');
@@ -824,10 +894,10 @@ async function handleIncomingReply(text, remoteJid) {
   // 1. Fetch distinct Target WhatsApp Numbers for each project (Strictly Isolated)
   const targetNumbers = await getTargetPhoneNumbers(db);
   const procTargetNumbers = await getProcurementTargetPhoneNumbers(db);
-  const resolvedPhone = resolvePhoneFromJid(remoteJid);
+  const resolvedPhone = await resolvePhoneFromJid(remoteJid, altJid);
   const rawId = remoteJid.split('@')[0].split(':')[0];
 
-  console.log(`📩 [WhatsApp Received] From: ${remoteJid} (Phone: +${resolvedPhone}) | Message: "${text}"`);
+  console.log(`📩 [WhatsApp Received] From: ${remoteJid} (Alt: ${altJid || 'none'} | Phone: +${resolvedPhone}) | Message: "${text}"`);
 
   // Identify sender project authorization with strict boundary checking
   const isProcSender = isPhoneInTargetList(resolvedPhone, rawId, procTargetNumbers);
@@ -835,8 +905,27 @@ async function handleIncomingReply(text, remoteJid) {
 
   if (!isProcSender && !isRationSender) {
     console.log(`ℹ️ [Ignored Unauthorized] Message received from unregistered phone: +${resolvedPhone} (raw: ${rawId})`);
+    logIncomingEvent({
+      event: 'ignored_unauthorized',
+      remoteJid,
+      altJid,
+      resolvedPhone,
+      text,
+      procTargetCount: procTargetNumbers.length,
+      rationTargetCount: targetNumbers.length
+    });
     return;
   }
+
+  logIncomingEvent({
+    event: 'authorized',
+    remoteJid,
+    altJid,
+    resolvedPhone,
+    text,
+    isProcSender,
+    isRationSender
+  });
 
   const normalized = text.trim().toUpperCase();
 
@@ -891,7 +980,9 @@ async function handleIncomingReply(text, remoteJid) {
   // Determine whether this message is destined for Procurement or Ration Store
   let isProcurement = false;
 
-  if (isProcSender && !isRationSender) {
+  if (isCancel && isProcSender) {
+    isProcurement = true;
+  } else if (isProcSender && !isRationSender) {
     // 100% EXCLUSIVE Procurement Officer!
     isProcurement = true;
   } else if (isRationSender && !isProcSender) {
@@ -1770,6 +1861,17 @@ app.get('/api/status', (req, res) => {
     botPhoneNumber,
     hasQr: Boolean(latestQrDataUrl),
     qrDataUrl: latestQrDataUrl
+  });
+});
+
+app.get('/api/debug-incoming', (req, res) => {
+  res.json({
+    connectionStatus,
+    botPhoneNumber,
+    socketId: currentSocketId,
+    procurementQueueLength: pendingProcurementQueue.length,
+    rationQueueLength: pendingAlertQueue.length,
+    recentIncomingLogs
   });
 });
 
