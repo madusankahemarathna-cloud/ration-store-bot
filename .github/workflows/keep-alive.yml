@@ -1,0 +1,22 @@
+name: Keep Render Bot Alive
+
+on:
+  schedule:
+    # Ping every 10 minutes so Render free tier never sleeps
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-render-alive
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render WhatsApp Service
+        run: |
+          echo "Pinging https://ration-store-bot.onrender.com/api/info at $(date -u)"
+          curl -fsS --max-time 60 --retry 2 --retry-delay 5 "https://ration-store-bot.onrender.com/api/info"
+          echo ""
+          echo "Keep-alive ping succeeded."
