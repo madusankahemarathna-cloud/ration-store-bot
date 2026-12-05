@@ -25,6 +25,30 @@ if (!fs.existsSync(AUTH_DIR)) {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
 }
 
+// Global crash protection so transient Baileys/network errors never kill the daily scheduler
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ [Process] Unhandled Rejection:', reason?.message || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('⚠️ [Process] Uncaught Exception:', err?.message || err);
+});
+
+let isRunningDailyAudit = false;
+
+function getColomboDateInfo() {
+  const now = new Date();
+  const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' }); // YYYY-MM-DD
+  const timeParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Colombo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(now);
+  const hour = Number(timeParts.find(p => p.type === 'hour')?.value || 0);
+  const minute = Number(timeParts.find(p => p.type === 'minute')?.value || 0);
+  return { dateStr, hour, minute };
+}
+
 // Bot State
 let sock = null;
 let connectionStatus = 'DISCONNECTED'; // 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED'
@@ -291,35 +315,32 @@ function cleanPhoneNumber(phone) {
 }
 
 /**
- * Format Days Remaining
+ * Format Days Remaining (Timezone-safe Asia/Colombo calendar day diff)
  */
 function getDaysRemaining(expiryDateVal) {
-  if (!expiryDateVal) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const dateStr = formatDateString(expiryDateVal);
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
 
-  let exp;
-  if (expiryDateVal.toDate && typeof expiryDateVal.toDate === 'function') {
-    exp = expiryDateVal.toDate();
-  } else if (typeof expiryDateVal === 'string') {
-    const parts = expiryDateVal.split('-').map(Number);
-    exp = new Date(parts[0], parts[1] - 1, parts[2]);
-  } else {
-    exp = new Date(expiryDateVal);
-  }
-  exp.setHours(0, 0, 0, 0);
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const expUtc = Date.UTC(y, m - 1, d);
 
-  const diffTime = exp.getTime() - today.getTime();
-  return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  const { dateStr: colomboDateStr } = getColomboDateInfo();
+  const [cy, cm, cd] = colomboDateStr.split('-').map(Number);
+  const nowUtc = Date.UTC(cy, cm - 1, cd);
+
+  return Math.round((expUtc - nowUtc) / (1000 * 60 * 60 * 24));
 }
 
 function formatDateString(expiryDateVal) {
   if (!expiryDateVal) return '';
-  if (typeof expiryDateVal === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(expiryDateVal)) {
-    return expiryDateVal;
+  if (typeof expiryDateVal === 'string') {
+    const trimmed = expiryDateVal.trim().split('T')[0];
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    return trimmed;
   }
   let dateObj = expiryDateVal.toDate ? expiryDateVal.toDate() : new Date(expiryDateVal);
-  return dateObj.toISOString().split('T')[0];
+  if (isNaN(dateObj.getTime())) return '';
+  return dateObj.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
 }
 
 /**
@@ -462,12 +483,15 @@ async function connectToWhatsApp(force = false) {
             lastConnectedAt: new Date().toISOString()
           }, { merge: true }).then(() => {
             console.log(`📡 [Firestore] Synced botStatus: CONNECTED (+${botPhoneNumber})`);
-            // Check if any procurement workflow prompts are pending dispatch
+            // Catch up daily 08:00 AM Ration Store Expiry Audit if Render restarted/slept around 08:00 AM
             setTimeout(() => {
+              ensureDailyExpiryAuditRan(firestore, 'whatsapp_connected').catch(err => {
+                console.error('⚠️ [Watchdog] Expiry catch-up error on connect:', err.message);
+              });
               dispatchProcurementPrompt(firestore).catch(err => {
                 console.error('⚠️ [Procurement] Auto-dispatch prompt error:', err.message);
               });
-            }, 3000);
+            }, 3500);
           }).catch((err) => {
             console.error('❌ [Firestore] Failed to sync CONNECTED status:', err.message);
           });
@@ -768,30 +792,33 @@ function initProcurementRealtimeListener(db) {
 }
 
 /**
- * Calculate Expiry Alert Milestone (3m, 2m, 1m, 14d, 7d, <=3d)
+ * Calculate Expiry Alert Milestone (3m, 2m, 1m, 14d, 7d, <=3d, <=0d EXPIRED)
  */
 function getAlertMilestone(days, lastAlertSent, isManual = false) {
   if (days === null) return null;
 
   let milestone = null;
 
-  if (days <= 3) {
-    if (lastAlertSent !== '3_DAYS') milestone = '3_DAYS';
+  if (days <= 0) {
+    if (lastAlertSent !== 'EXPIRED') milestone = 'EXPIRED';
+  } else if (days <= 3) {
+    if (!['3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '3_DAYS';
   } else if (days <= 7) {
-    if (lastAlertSent !== '7_DAYS' && lastAlertSent !== '3_DAYS') milestone = '7_DAYS';
+    if (!['7_DAYS', '3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '7_DAYS';
   } else if (days <= 14) {
-    if (lastAlertSent !== '14_DAYS' && lastAlertSent !== '7_DAYS' && lastAlertSent !== '3_DAYS') milestone = '14_DAYS';
+    if (!['14_DAYS', '7_DAYS', '3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '14_DAYS';
   } else if (days <= 30) {
-    if (lastAlertSent !== '30_DAYS' && lastAlertSent !== '14_DAYS' && lastAlertSent !== '7_DAYS' && lastAlertSent !== '3_DAYS') milestone = '30_DAYS';
+    if (!['30_DAYS', '14_DAYS', '7_DAYS', '3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '30_DAYS';
   } else if (days <= 60) {
-    if (!['60_DAYS', '30_DAYS', '14_DAYS', '7_DAYS', '3_DAYS'].includes(lastAlertSent)) milestone = '60_DAYS';
+    if (!['60_DAYS', '30_DAYS', '14_DAYS', '7_DAYS', '3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '60_DAYS';
   } else if (days <= 90) {
-    if (!['90_DAYS', '60_DAYS', '30_DAYS', '14_DAYS', '7_DAYS', '3_DAYS'].includes(lastAlertSent)) milestone = '90_DAYS';
+    if (!['90_DAYS', '60_DAYS', '30_DAYS', '14_DAYS', '7_DAYS', '3_DAYS', 'EXPIRED'].includes(lastAlertSent)) milestone = '90_DAYS';
   }
 
   // If manual test triggered, force alert for current tier if within 90 days
   if (isManual && !milestone && days <= 90) {
-    if (days <= 3) milestone = '3_DAYS';
+    if (days <= 0) milestone = 'EXPIRED';
+    else if (days <= 3) milestone = '3_DAYS';
     else if (days <= 7) milestone = '7_DAYS';
     else if (days <= 14) milestone = '14_DAYS';
     else if (days <= 30) milestone = '30_DAYS';
@@ -1330,77 +1357,138 @@ Next reminder will be sent as scheduled.
  * Uses One-by-One Sequential Waiting Queue so alerts never overwrite each other
  */
 async function runDailyExpiryAudit(isManual = false) {
-  console.log(`⏰ [Audit] Running expiry audit (Manual: ${isManual}, Time: ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Colombo' })})...`);
-
-  const db = getDb();
-  if (!db) {
-    console.error('❌ Cannot run audit: Firestore is not connected.');
-    return { count: 0, error: 'Firestore disconnected' };
+  if (!isManual && isRunningDailyAudit) {
+    console.log('⏳ [Audit] Daily expiry audit already running. Skipping duplicate.');
+    return { count: 0, skipped: 'already_running' };
   }
 
-  // 1. Fetch Target WhatsApp Numbers from settings/config
-  const targetNumbers = await getTargetPhoneNumbers(db);
-  if (targetNumbers.length === 0) {
-    console.log('⚠️ [Audit] No target WhatsApp numbers configured in settings/config.');
-    return { count: 0, message: 'targetWhatsAppNumbers empty' };
-  }
+  isRunningDailyAudit = true;
+  try {
+    console.log(`⏰ [Audit] Running expiry audit (Manual: ${isManual}, Time: ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Colombo' })})...`);
 
-  // 2. Fetch all batches from stock_batches collection
-  const snapshot = await db.collection('stock_batches').get();
-  if (snapshot.empty) {
-    console.log('ℹ️ [Audit] No batches found in stock_batches collection.');
-    await saveAlertQueue(db, []);
-    return { count: 0, message: 'No batches' };
-  }
-
-  // 3. Collect all batches that hit an alert milestone
-  const candidates = [];
-  for (const doc of snapshot.docs) {
-    const batch = doc.data();
-    const batchId = doc.id;
-    const days = getDaysRemaining(batch.expiryDate);
-
-    if (days === null) continue;
-
-    // Check Milestones: 3m (90d), 2m (60d), 1m (30d), 14d, 7d, <=3d
-    const milestone = getAlertMilestone(days, batch.lastAlertSent, isManual);
-
-    if (milestone) {
-      candidates.push({
-        batchId,
-        itemName: batch.itemName,
-        expiryDate: formatDateString(batch.expiryDate),
-        days,
-        milestone,
-        milestoneDesc: getMilestoneDescription(milestone, days)
-      });
+    const db = getDb();
+    if (!db) {
+      console.error('❌ Cannot run audit: Firestore is not connected.');
+      return { count: 0, error: 'Firestore disconnected' };
     }
+
+    if (!isManual && (connectionStatus !== 'CONNECTED' || !sock)) {
+      console.log('⚠️ [Audit] WhatsApp bot is not CONNECTED yet. Deferring daily audit until reconnect...');
+      return { count: 0, skipped: 'bot_offline' };
+    }
+
+    // 1. Fetch Target WhatsApp Numbers from settings/config
+    const targetNumbers = await getTargetPhoneNumbers(db);
+    if (targetNumbers.length === 0) {
+      console.log('⚠️ [Audit] No target WhatsApp numbers configured in settings/config.');
+      return { count: 0, message: 'targetWhatsAppNumbers empty' };
+    }
+
+    // 2. Fetch all batches from stock_batches collection
+    const snapshot = await db.collection('stock_batches').get();
+    if (snapshot.empty) {
+      console.log('ℹ️ [Audit] No batches found in stock_batches collection.');
+      await saveAlertQueue(db, []);
+      if (!isManual) {
+        const { dateStr } = getColomboDateInfo();
+        await db.collection('settings').doc('config').set({
+          lastDailyAuditDate: dateStr,
+          lastDailyAuditAt: new Date().toISOString()
+        }, { merge: true }).catch(() => { });
+      }
+      return { count: 0, message: 'No batches' };
+    }
+
+    // 3. Collect all batches that hit an alert milestone
+    const candidates = [];
+    for (const doc of snapshot.docs) {
+      const batch = doc.data();
+      const batchId = doc.id;
+      const days = getDaysRemaining(batch.expiryDate);
+
+      if (days === null) continue;
+
+      // Check Milestones: 3m (90d), 2m (60d), 1m (30d), 14d, 7d, <=3d, <=0d EXPIRED
+      const milestone = getAlertMilestone(days, batch.lastAlertSent, isManual);
+
+      if (milestone) {
+        candidates.push({
+          batchId,
+          itemName: batch.itemName,
+          expiryDate: formatDateString(batch.expiryDate),
+          days,
+          milestone,
+          milestoneDesc: getMilestoneDescription(milestone, days)
+        });
+      }
+    }
+
+    if (candidates.length === 0) {
+      console.log('🏁 [Audit Finished] No batches require alerts today.');
+      if (!isManual) {
+        const { dateStr } = getColomboDateInfo();
+        await db.collection('settings').doc('config').set({
+          lastDailyAuditDate: dateStr,
+          lastDailyAuditAt: new Date().toISOString()
+        }, { merge: true }).catch(() => { });
+      }
+      return { count: 0, totalQueued: 0, recipients: targetNumbers.length };
+    }
+
+    // 4. Sort by most urgent first (fewest days remaining first)
+    candidates.sort((a, b) => a.days - b.days);
+
+    const total = candidates.length;
+    const queueItems = candidates.map((item, idx) => ({
+      ...item,
+      index: idx + 1,
+      total
+    }));
+
+    // 5. Persist queue in Firestore and memory, then dispatch ONLY the 1st item (#1 of N)
+    await saveAlertQueue(db, queueItems);
+    console.log(`📋 [Audit Queue Created] ${total} item(s) queued in order of urgency. Dispatching item 1 of ${total}...`);
+
+    const firstDispatched = await dispatchNextFromQueue(db, targetNumbers, false);
+    const alertsDispatched = firstDispatched ? 1 : 0;
+
+    if (!isManual && firstDispatched) {
+      const { dateStr } = getColomboDateInfo();
+      await db.collection('settings').doc('config').set({
+        lastDailyAuditDate: dateStr,
+        lastDailyAuditAt: new Date().toISOString()
+      }, { merge: true }).catch(() => { });
+    }
+
+    console.log(`🏁 [Audit Finished] Dispatched 1st alert (${firstDispatched?.itemName || 'none'}); ${Math.max(0, total - 1)} remaining in waiting queue.`);
+    return { count: alertsDispatched, totalQueued: total, recipients: targetNumbers.length };
+  } finally {
+    isRunningDailyAudit = false;
   }
+}
 
-  if (candidates.length === 0) {
-    console.log('🏁 [Audit Finished] No batches require alerts today.');
-    return { count: 0, totalQueued: 0, recipients: targetNumbers.length };
+/**
+ * Guaranteed Daily Watchdog:
+ * Ensures the 08:00 AM Ration Store Expiry Audit ALWAYS runs once per Sri Lanka day,
+ * even if Render restarted or WhatsApp was briefly reconnecting at 08:00 AM.
+ */
+async function ensureDailyExpiryAuditRan(db, trigger = 'watchdog') {
+  if (!db || connectionStatus !== 'CONNECTED' || !sock) return;
+
+  const { dateStr: today, hour, minute } = getColomboDateInfo();
+  const minutesSinceMidnight = hour * 60 + minute;
+  if (minutesSinceMidnight < 8 * 60) return;
+
+  try {
+    const doc = await db.collection('settings').doc('config').get();
+    const cfg = doc.exists ? (doc.data() || {}) : {};
+    if (cfg.lastDailyAuditDate !== today) {
+      console.log(`🛡️ [Watchdog:${trigger}] Daily 08:00 AM Expiry Audit has not run yet for ${today}. Running catch-up now...`);
+      await runDailyExpiryAudit(false);
+    }
+  } catch (err) {
+    console.error('⚠️ [Watchdog] Failed checking lastDailyAuditDate:', err.message);
   }
-
-  // 4. Sort by most urgent first (fewest days remaining first)
-  candidates.sort((a, b) => a.days - b.days);
-
-  const total = candidates.length;
-  const queueItems = candidates.map((item, idx) => ({
-    ...item,
-    index: idx + 1,
-    total
-  }));
-
-  // 5. Persist queue in Firestore and memory, then dispatch ONLY the 1st item (#1 of N)
-  await saveAlertQueue(db, queueItems);
-  console.log(`📋 [Audit Queue Created] ${total} item(s) queued in order of urgency. Dispatching item 1 of ${total}...`);
-
-  const firstDispatched = await dispatchNextFromQueue(db, targetNumbers, false);
-  const alertsDispatched = firstDispatched ? 1 : 0;
-
-  console.log(`🏁 [Audit Finished] Dispatched 1st alert (${firstDispatched?.itemName || 'none'}); ${Math.max(0, total - 1)} remaining in waiting queue.`);
-  return { count: alertsDispatched, totalQueued: total, recipients: targetNumbers.length };
 }
 
 // -------------------------------------------------------------
@@ -2005,6 +2093,19 @@ app.get('/procurement', async (req, res) => {
   }
 });
 
+// Lightweight Health Check endpoint for keep-alive monitors
+app.get('/health', (req, res) => {
+  const { dateStr, hour, minute } = getColomboDateInfo();
+  res.status(200).json({
+    ok: true,
+    status: connectionStatus,
+    botPhoneNumber,
+    colomboDate: dateStr,
+    colomboTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    uptimeSeconds: Math.round(process.uptime())
+  });
+});
+
 // Daily Procurement Workflow Prompt Cron at 09:00 AM and 03:00 PM
 cron.schedule('0 9,15 * * *', () => {
   console.log('⏰ [Daily Cron] Dispatching daily procurement workflow prompt (09:00 AM / 03:00 PM)...');
@@ -2012,13 +2113,32 @@ cron.schedule('0 9,15 * * *', () => {
   if (db) dispatchProcurementPrompt(db);
 }, { timezone: 'Asia/Colombo' });
 
+// Reliability Watchdog: Checks every 10 minutes that today's 08:00 AM Expiry Audit ran
+setInterval(() => {
+  const db = getDb();
+  if (db) {
+    ensureDailyExpiryAuditRan(db, 'interval').catch(err => {
+      console.error('⚠️ [Watchdog] Interval check error:', err.message);
+    });
+  }
+}, 10 * 60 * 1000);
+
+// Backup Self Keep-Alive Ping (uses Render's automatic RENDER_EXTERNAL_URL every 10 minutes)
+if (process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => {
+    const url = `${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/health`;
+    fetch(url).catch(() => { });
+  }, 10 * 60 * 1000);
+}
+
 // Start Server & Connect
 app.listen(PORT, () => {
   console.log(`=======================================================`);
   console.log(`🤖 RATION STORE WHATSAPP SERVICE ONLINE`);
   console.log(`📡 Dashboard: http://localhost:${PORT}`);
   console.log(`📲 QR Pairing: http://localhost:${PORT}/qr`);
-  console.log(`⏰ Daily Expiry Check: 08:00 AM (Asia/Colombo)`);
+  console.log(`🩺 Health Check: http://localhost:${PORT}/health`);
+  console.log(`⏰ Daily Expiry Check: 08:00 AM (Asia/Colombo) + Auto Catch-up`);
   console.log(`=======================================================`);
 
   // Initialize Firebase, WhatsApp and Realtime Listeners
